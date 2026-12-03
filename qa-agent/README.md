@@ -2,7 +2,7 @@
 
 When a pull request is merged, this tool works out **what the change can break**, asks an LLM to write
 **QA scenarios**, maps them onto your **existing Playwright suite**, **automates the missing ones**, runs
-**only the affected tests**, and reports the result and the **LLM cost** on the PR.
+**only the affected tests**, and reports the result on the PR.
 
 ```
 PR merged ─► git diff ─► static impact analysis ─► Agent 1 (QA architect)      ─► Agent 2 (automation engineer)
@@ -10,7 +10,7 @@ PR merged ─► git diff ─► static impact analysis ─► Agent 1 (QA archi
                            journey map - no AI)      existing test X / missing"   rewrites on failure (self-heal)
                                                                     │
          PR comment + report  ◄─  run affected tests only  ◄────────┘      green → PR with new tests
-         (+ cost report)          (existing + new)                          red   → new tests held back for review
+         (+ report)               (existing + new)                          red   → new tests held back for review
 ```
 
 ## What is in this folder
@@ -20,8 +20,6 @@ PR merged ─► git diff ─► static impact analysis ─► Agent 1 (QA archi
 | `../post_merge_qa_agent.py` | The agent (Python standard library only, no `pip install`). |
 | `qa-agent.config.json` | **All project-specific settings.** The only file you edit to move to a new project. |
 | `prompts/agent1.md`, `prompts/agent2.md` | The LLM prompts. Created from defaults on the first run, then **read from these files** - edit to tune. |
-| `pricing.json` | Claude API list prices used by the cost report. |
-| `qa_cost.py` | Token and cost calculator. Also runnable on its own (`python qa-agent/qa_cost.py`). |
 | `../.github/workflows/post-merge-qa.yml` | Runs the agent after a merge. |
 
 ## Quick start (this repository)
@@ -34,7 +32,7 @@ PR merged ─► git diff ─► static impact analysis ─► Agent 1 (QA archi
    - **Anthropic** - add `ANTHROPIC_API_KEY` (Claude API, billed per token; a Claude.ai subscription does not include API access).
 4. Merge any PR that changes application code, or run **Actions → Post-Merge Autonomous QA Pipeline → Run workflow**
    (`base` = the full commit SHA to diff from; leave `dry_run` off).
-5. Read the PR comment (report + cost). If everything passed, merge the `qa-agent/tests-…` PR the agent opens.
+5. Read the PR comment (the report). If everything passed, merge the `qa-agent/tests-…` PR the agent opens.
 
 Try it on your machine first (no LLM, no browser, no Docker): `.\run-qa-local.ps1` (dry run, prints the impact analysis).
 Full local run: `.\run-qa-local.ps1 -Mode full -Base <sha> -Head main` (needs Docker, Node, .NET and an LLM key in your shell).
@@ -73,7 +71,6 @@ You need: an automated test suite in **any framework** (Playwright, Cypress, Jes
 | `ui_markup` | `dirs` + `extensions` of UI files Agent 2 reads to pick real locators. |
 | `test_data` | **Seed data files the agent may use** (name, price...). `line` is the format per item, e.g. `"- {Name} (${Price})"`. Stops the LLM inventing data. |
 | `prompt_vars` | Project-specific text filled into the prompts (helper rules, login rules, example values). |
-| `cost` | `free_providers`, `reference_models` and `prs_per_month` for the cost report. |
 
 Anything not set falls back to a generic default, so a minimal config works.
 
@@ -146,18 +143,13 @@ the agent writes them from its built-in defaults, filled in from your config; **
 - `QA_REFRESH_PROMPTS=1` regenerates a file from the defaults (the old one is kept as `.md.bak`).
 - Commit the files, so every run (and every teammate) uses the same prompts.
 
-## Cost report
+## Setting up a new project (`--init`)
 
-Every LLM response reports its token counts; the agent records them and `qa_cost.py` prices them with `pricing.json`.
-Each run writes `qa-results/qa-cost-report.md`, `qa-cost-report.html` and `llm-usage.json` (uploaded with the run's artifacts) and
-adds a **LLM cost** section to the PR comment:
-
-- tokens per stage (Agent 1, Agent 2 write, Agent 2 self-heal)
-- what the run **actually** cost (free tiers = $0.00; Anthropic is priced from `pricing.json`)
-- what the same run would cost on Claude Haiku / Sonnet / Opus, per run and per month at `prs_per_month`
-
-Notes: figures for models other than the one that answered are **estimates** (tokenizers differ). Update `pricing.json`
-when prices change (source: the Claude API pricing page). For a quick demo: `python qa-agent/qa_cost.py --prs-per-month 200`.
+Run `python post_merge_qa_agent.py --init` in the repository root. It reads the repo (test framework, test folder,
+source folders, port, helper files, seed data, pages) and writes a first draft of `qa-agent/qa-agent.config.json`,
+a workflow file and `qa-agent/SETUP-TODO.md`. Items it could only guess are marked there with the exact config key
+to fill in and who usually knows the answer. `--init --check` only prints the review without writing files.
+Existing files are never overwritten (a `.draft` copy is written instead).
 
 ## Safety guardrails
 
@@ -192,5 +184,5 @@ when prices change (source: the Claude API pricing page). For a quick demo: `pyt
 2. Merge a PR that changes one UI component. Open the Actions run.
 3. Open the PR comment: blast radius → scenarios → **covered / newly automated** → **only affected tests ran**.
 4. Open the `qa-agent/tests-…` PR: the generated Playwright spec, reviewed like any other.
-5. Show the cost section: tokens per stage, $0.00 on the free tier, and the same run priced on Claude Haiku / Sonnet / Opus.
+5. If a generated test fails validation, show the draft PR that holds it back for the QA team.
 6. Second change: previously generated tests now show as **covered**; only the new behaviour is automated.

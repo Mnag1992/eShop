@@ -3,7 +3,7 @@ Post-Merge Autonomous QA Pipeline (project-agnostic)
 ====================================================
 
 Triggered when a PR is merged into main (see .github/workflows/post-merge-qa.yml).
-The automation suite can be ANY test framework (Playwright, Cypress, Jest, Vitest, pytest or a custom
+The automation suite can be ANY test framework (Playwright, Cypress, Jest, Vitest, pytest, Cucumber-Java or a custom
 command): everything framework-specific is the "runner" section of the config (see RUNNER_PRESETS).
 
 Everything project-specific lives in qa-agent/qa-agent.config.json (paths, journey map,
@@ -183,7 +183,44 @@ _PYTEST = {**_PW,
 - Test function names start with test_ followed by the scenario id, e.g. test_TC_CART_001_adds_item.
 - A test that checks something is absent must also assert something that proves the code ran.""",
 }
-RUNNER_PRESETS = {"playwright": _PW, "cypress": _CY, "jest": _JEST, "vitest": _VITEST, "pytest": _PYTEST}
+_CUKE_RULES = """- Write ONE Gherkin .feature file: a 'Feature:' line, then one 'Scenario:' per QA scenario. {{helpers_rules}}
+- Use ONLY steps that already exist in the step definitions shown in the framework section. Copy their wording exactly and only change the quoted values. Do NOT invent new steps and do NOT write Java.
+- {{auth_rules}}
+- Every scenario is independent: it starts with its own Given/When step that opens a page; never rely on a previous scenario.
+- Only use pages, field names, labels and texts that exist in the provided markup, test data and existing features.
+- Every scenario must end with a Then step that proves the expected result (a page title or a text). A scenario that checks something is NOT shown must also assert something that proves the page rendered.
+- If a scenario cannot be written with the existing steps, skip it (it becomes a manual check)."""
+
+# Cucumber (Gherkin) scenarios run by Java + Selenium through Maven. A "test" is one Scenario; its id is
+# <feature file>:<line>. Selection uses -Dcucumber.features=<file>:<line>:<line>,<file2>; results come from
+# Cucumber's own junit plugin. Agent 2 writes .feature files that reuse the project's existing step definitions
+# (shown to it as helper files); a scenario with no matching step is left as a manual check.
+_CUKE = {**_PW,
+    "label": "Cucumber (Java)", "code_lang": "gherkin", "language_name": "Gherkin",
+    "automation_phrase": "through the user interface with Cucumber scenarios that use the existing step definitions",
+    "suite_description": "Cucumber (Gherkin) scenarios in .feature files, run with Java, Selenium and Maven, that drive the application in a browser.",
+    "e2e_dir": "src/test/resources/scenarios",
+    "global_files": ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle"],
+    "spec_globs": ["*.feature"], "spec_suffix": ".feature", "support_exts": [".feature", ".java"],
+    "generated_name": "{name}.{auth}.feature",
+    "test_regex": r"^\s*Scenario(?: Outline| Template)?:\s*(?P<title>.+?)\s*$",
+    "block_style": "indent",              # a scenario runs from its first @tag line to the next scenario
+    "title_key_regex": r"^\S+",
+    "id_template": "{file}:{line}", "target_template": "{id}", "targets_join": ",", "merge_lines": True,
+    "page_guard": "words", "rows_by_title": True, "skipped_is_failure": True,
+    "list_cmd": [], "list_ok_regex": "",
+    "exec_cmd": ["mvnw", "-B", "-P", "itest", "integration-test", "-Dcucumber.features={spec}",
+                 "-Dcucumber.plugin=pretty,junit:{junit}"],
+    "exec_results": "junit",
+    "run_cmd": ["mvnw", "-B", "-P", "itest", "integration-test", "-Dcucumber.features={targets}",
+                "-Dcucumber.plugin=pretty,junit:{junit}"],
+    "env": {"CI": "true"}, "exec_env": {}, "headed_env": {"CI": "false"}, "install_cmd": [],
+    "negative_markers": ["should not see", "not displayed", "not visible", "is not shown", "no longer"],
+    "assert_regex": r"(?m)^\s*(?:Then|And|But)\s+.*",
+    "agent2_rules": _CUKE_RULES,
+}
+RUNNER_PRESETS = {"playwright": _PW, "cypress": _CY, "jest": _JEST, "vitest": _VITEST, "pytest": _PYTEST,
+                  "cucumber-java": _CUKE}
 RUNNER_PRESETS["generic"] = {**_PW, "label": "custom framework"}  # starting point for a fully custom "runner"
 
 # --------------------------------------------------------------------------- #
@@ -205,6 +242,10 @@ def _load_config():
         "cost": {"free_providers": ["github", "gemini"],
                  "reference_models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"], "prs_per_month": 50},
         "prompt_vars": {},
+        "components": {},        # {"owner": ["src/main/java/.../owner", "src/main/resources/templates/owners"]}: non-.NET layouts
+        "support_dirs": [],      # shared test code (step definitions, drivers): a change here affects every journey
+        "no_login": False,       # the application has no login: generated tests are always "anon"
+        "default_owner": "WebApp",
     }
     path = os.getenv("QA_CONFIG", "qa-agent/qa-agent.config.json")
     try:
@@ -242,6 +283,7 @@ GENERATED_DIR = CFG["generated_dir"] or f"{E2E_DIR}/generated"   # <generated_di
 LOGIN_SETUP = CFG["login_setup"]            # "" = the suite has no login setup project
 RESULTS_DIR = "qa-results"
 QUARANTINE_DIR = "qa-quarantine"
+FAILED_DRAFTS = {}  # spec path -> (last code, last error) for specs Agent 2 could not get passing
 REPORT_FILE = "qa-report.md"
 SOURCE_EXTS = tuple(CFG["source_extensions"])
 EXCLUDED_PROJECTS = set(CFG["excluded_projects"])
@@ -536,6 +578,12 @@ def clean_env(extra=None):
 
 
 def tool(name):
+    if name in ("mvnw", "gradlew"):  # the project's own wrapper (mvnw.cmd on Windows), else the installed tool
+        local = os.path.abspath(name + (".cmd" if os.name == "nt" else ""))
+        if os.path.exists(local):
+            return local
+        name = name[:-1] if name == "mvnw" else "gradle"
+        name = "mvn" if name == "mvn" else name
     path = shutil.which(name) or shutil.which(f"{name}.cmd") or shutil.which(f"{name}.exe")
     if not path:
         raise SystemExit(f"❌ '{name}' not found on PATH.")
@@ -581,7 +629,7 @@ TYPE_DECL = re.compile(r"\b(?:class|record|interface|struct|enum)\s+([A-Z]\w*)")
 def declared_types(path):
     if path.endswith(".razor"):
         return {os.path.basename(path).split(".")[0]}  # a Razor component's type is its file name
-    if path.endswith(".cs"):
+    if path.endswith((".cs", ".java")):
         return set(TYPE_DECL.findall(read(path)))
     if path.endswith(SOURCE_EXTS):  # other languages: a file's "type" is its file name
         return {os.path.basename(path).split(".")[0]}
@@ -644,6 +692,10 @@ def load_projects():
         shared = {norm(s) for s in re.findall(r'<Compile\s+Include="\.\.[\\/]Shared[\\/]([^"]+)"', text)}
         projects[name] = {"name": name, "dir": os.path.dirname(csproj), "refs": refs - EXCLUDED_PROJECTS,
                           "shared": shared}
+    if not projects and CFG["components"]:  # configured components: name -> folders (or single files)
+        for name, dirs in CFG["components"].items():
+            dirs = [norm(d).rstrip("/") for d in ([dirs] if isinstance(dirs, str) else dirs)]
+            projects[name] = {"name": name, "dir": dirs[0], "dirs": dirs, "refs": set(), "shared": set()}
     if not projects:  # not a .NET layout: every top-level folder under src_dir is a component
         for d in sorted(glob.glob(f"{SRC_DIR}/*/")):
             d = norm(d).rstrip("/")
@@ -655,8 +707,9 @@ def load_projects():
 
 def owner_project(path, projects):
     for p in projects.values():
-        if path.startswith(p["dir"] + "/"):
-            return p["name"]
+        for d in p.get("dirs") or [p["dir"]]:
+            if path == d or path.startswith(d + "/"):
+                return p["name"]
     return None
 
 
@@ -672,8 +725,14 @@ def owners_of(path, projects):
 
 
 def project_files(project):
-    return [norm(f) for ext in SOURCE_EXTS for f in glob.glob(f"{project['dir']}/**/*{ext}", recursive=True)
-            if not any(x in norm(f) for x in ("/obj/", "/bin/", "/node_modules/"))]
+    found = []
+    for d in project.get("dirs") or [project["dir"]]:
+        if os.path.isfile(d):
+            found.append(d)
+            continue
+        found += [norm(f) for ext in SOURCE_EXTS for f in glob.glob(f"{d}/**/*{ext}", recursive=True)
+                  if not any(x in norm(f) for x in ("/obj/", "/bin/", "/node_modules/", "/target/"))]
+    return list(dict.fromkeys(found))
 
 
 def static_impact(changed_files, projects):
@@ -686,6 +745,8 @@ def static_impact(changed_files, projects):
                 changed_src.setdefault(owner, []).append(f)
         elif f.startswith(SHARED_DIR + "/"):
             full_run = True  # shared code that no known project links: be safe, consider every journey
+        elif any(f.startswith(d.rstrip("/") + "/") for d in CFG["support_dirs"]):
+            full_run = True  # shared test code (step definitions, drivers) -> every journey may be affected
         elif f.startswith(f"{E2E_DIR}/") and f.endswith(tuple(RUNNER["support_exts"])):
             if is_spec_file(f):
                 changed_e2e.add(f)
@@ -817,6 +878,14 @@ def catalog_block():
     """The seeded test data (config 'test_data'): the ONLY values that exist in the test environment."""
     blocks = []
     for entry in CFG["test_data"]:
+        if entry.get("format") == "text":  # a plain file (SQL inserts, CSV ...), optionally filtered by a regex
+            text = read(entry["file"])
+            if entry.get("grep"):
+                text = "\n".join(l for l in text.splitlines() if re.search(entry["grep"], l))
+            if text.strip():
+                note = entry.get("note", "the ONLY values that exist; names and values are exact")
+                blocks.append(f"## {entry.get('title', 'Test data')} ({note})\n" + text[:entry.get("max_chars", 6000)])
+            continue
         try:
             with open(entry["file"], encoding="utf-8-sig") as f:
                 items = json.load(f)
@@ -1036,10 +1105,11 @@ def agent_2_automate(analysis, static):
         return []
 
     # owner prefix lets later runs pick generated specs by impacted project (see static_impact)
-    owner = (static["changed_projects"] or ["WebApp"])[0]
+    owner = (static["changed_projects"] or [CFG["default_owner"]])[0]
     groups = {}
     for s in todo:
-        key = (safe_name(s.get("target_spec"), "GeneratedImpact"), "auth" if s.get("logged_in", True) else "anon")
+        key = (safe_name(s.get("target_spec"), "GeneratedImpact"),
+               "auth" if s.get("logged_in", True) and not CFG["no_login"] else "anon")
         groups.setdefault(key, []).append(s)
 
     framework = "\n".join(f"### {f}\n```{CODE_LANG}\n{read(f, 5000)}\n```"
@@ -1084,7 +1154,7 @@ def agent_2_automate(analysis, static):
                     s["automated_in"] = path
         else:
             for s in group:
-                s["note"] = "automation attempt failed validation - needs manual automation"
+                s["note"] = "automation attempt failed validation - last draft saved in the draft PR for a QA engineer to finish"
     return generated
 
 
@@ -1194,7 +1264,44 @@ def execute_spec(path):
                 walk(suite)
       except (OSError, ValueError):
         pass
-    return result.returncode == 0, out[-6000:], failed
+    ok = result.returncode == 0 and not failed  # some runners (e.g. Maven failsafe at integration-test) exit 0 on failed tests
+    if RUNNER.get("skipped_is_failure") and RUNNER["exec_results"] == "junit":
+        rows = parse_junit(junit)
+        skipped = [r[1] for r in rows if r[2] == "SKIP"]
+        if skipped:  # Cucumber reports a scenario with an undefined step as skipped - never accept that as a pass
+            ok = False
+            failed += skipped
+            out += ("\n\nThese scenarios were SKIPPED, usually because a step has no matching step definition "
+                    "(use only steps that exist, with their exact wording): " + ", ".join(skipped))
+        if not rows:
+            ok = False
+            out += "\n\nNo scenario ran: check the Scenario lines and the file path."
+    # keep the REAL failure visible: drop agent/banner noise, then put each failed scenario's own message at the end
+    noise = re.compile(r"jacoco|reports\.cucumber\.io|Share your Cucumber Report|Activate publ|^[\s│┌└─┐┘]+$|^\s*\.\.\. \d+ more|^\s+at (org\.jacoco|java\.instrument|jdk\.internal)", re.I)
+    out = "\n".join(l for l in out.splitlines() if not noise.search(l))
+    if RUNNER["exec_results"] == "junit":
+        details = fail_details(junit)
+        if details:
+            return ok, out[-3500:] + "\n\nFAILED SCENARIOS (exact failure messages):\n" + details, failed
+    return ok, out[-6000:], failed
+
+
+def fail_details(path):
+    """The failure text of every failed scenario in a JUnit XML file (what the test itself reported)."""
+    if not os.path.exists(path):
+        return ""
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return ""
+    lines = []
+    for tc in root.iter("testcase"):
+        for tag in ("failure", "error"):
+            node = tc.find(tag)
+            if node is not None:
+                text = " ".join(((node.get("message") or "") + " " + (node.text or "")).split())
+                lines.append(f"- {tc.get('name')}: {text[:700]}")
+    return "\n".join(lines)
 
 
 def title_key(title):
@@ -1340,9 +1447,18 @@ def write_with_self_healing(path, user_prompt, heal_context=None):
             ok, _, _ = execute_spec(path)
         if ok:
             print(f"✅ Agent 2: kept the passing tests, dropped {len(dropped)} failing: {', '.join(dropped)}")
+            try:  # the failing scenarios are not lost: save them as a draft for a QA engineer to finish
+                all_titles = [t for t in map(test_title, code.splitlines()) if t is not None]
+                failing_only = salvage_passing_tests(code, [t for t in all_titles if t not in dropped])
+                if failing_only:
+                    base, ext = os.path.splitext(path)
+                    FAILED_DRAFTS[base + ".failed" + ext] = (failing_only[0], (errors or "")[-1500:])
+            except Exception as e:  # never let the draft step break the run
+                print(f"ℹ️  could not save the failing scenarios as a draft: {e}")
             return True, dropped
-    print(f"❌ Agent 2: {path} still invalid - discarded.")
+    print(f"❌ Agent 2: {path} still invalid - kept as a draft for human review, not added to the suite.")
     if os.path.exists(path):
+        FAILED_DRAFTS[path] = (read(path), (errors or "")[-1500:])
         os.remove(path)
     return False, []
 
@@ -1350,6 +1466,17 @@ def write_with_self_healing(path, user_prompt, heal_context=None):
 # --------------------------------------------------------------------------- #
 # Stage 4: Targeted execution & reporting
 # --------------------------------------------------------------------------- #
+def _opens_page(body, page):
+    """Does this test file visit the page? goto('/cart') for code suites; for Gherkin the page's words (owners, find ...)."""
+    if RUNNER.get("page_guard") == "words":
+        for w in (w for w in re.split(r"[/\-_]+", page) if len(w) >= 4):
+            base = w[:-1] if w.endswith("s") else w
+            if re.search(r"(?i)\b" + re.escape(base) + r"s?\b", body):
+                return True
+        return False
+    return re.search(r"goto\(\s*['\"`]" + re.escape(page) + r"['\"`?/]", body) is not None
+
+
 def select_tests(analysis, static, inventory, generated, llm_ok):
     """
     Affected tests only:
@@ -1366,7 +1493,7 @@ def select_tests(analysis, static, inventory, generated, llm_ok):
             if t["id"] in ids or t["file"] not in static["candidate_specs"]:
                 continue
             body = read(t["file"])
-            if any(re.search(r"goto\(\s*['\"`]" + re.escape(pg) + r"['\"`?/]", body) for pg in pages):
+            if any(_opens_page(body, pg) for pg in pages):
                 ids.add(t["id"])
         selected = [t for t in inventory if t["id"] in ids]
     else:
@@ -1377,6 +1504,19 @@ def select_tests(analysis, static, inventory, generated, llm_ok):
 def run_e2e(selected, generated):
     ids = [RUNNER["target_template"].format(id=t["id"], file=t["file"], line=t["line"], title=t["title"]) for t in selected]
     targets = list(dict.fromkeys(ids + generated))  # file-level runners: one entry per file
+    if RUNNER.get("merge_lines"):  # Cucumber: file.feature:3:7 instead of file.feature:3,file.feature:7
+        merged = {}
+        for tg in targets:
+            m = re.match(r"^(.*?)(?::(\d+(?::\d+)*))?$", tg)
+            file, lines = m.group(1), m.group(2)
+            if file in merged and merged[file] is None:
+                continue
+            if lines is None:
+                merged[file] = None  # the whole file
+            else:
+                merged.setdefault(file, [])
+                merged[file] += [n for n in lines.split(":") if n not in merged[file]]
+        targets = [f if ls is None else ":".join([f] + ls) for f, ls in merged.items()]
     if not targets:
         print("ℹ️  No affected automated tests to execute.")
         return False, []
@@ -1402,7 +1542,8 @@ def run_e2e(selected, generated):
     rows = parse_junit(junit)
     if proc.returncode != 0 and not rows:
         rows = [("e2e", f"({RUNNER['label']} run)", "FAIL", "", f"{RUNNER['label']} exited with {proc.returncode}")]
-    return proc.returncode != 0, rows
+    # trust the results too: a runner can exit 0 although scenarios failed (Maven failsafe runs verify later)
+    return proc.returncode != 0 or any(r[2] == "FAIL" for r in rows), rows
 
 
 def quarantine_generated_tests(generated):
@@ -1424,10 +1565,26 @@ def quarantine_generated_tests(generated):
 GEN_MARK = os.path.basename(GENERATED_DIR.rstrip("/"))
 
 
+_GEN_TITLES = None
+
+
+def _generated_titles():
+    """Scenario titles of the generated feature files (Cucumber's JUnit rows carry the feature name, not the path)."""
+    global _GEN_TITLES
+    if _GEN_TITLES is None:
+        _GEN_TITLES = set()
+        for d in (GENERATED_DIR, QUARANTINE_DIR):
+            for f in list_spec_files(d, recursive=True):
+                _GEN_TITLES |= {x for x in map(test_title, read(f).splitlines()) if x}
+    return _GEN_TITLES
+
+
 def is_generated_row(row):
     """Is this result row from a newly generated spec? (JUnit classname is the file path or dotted module path)"""
     cls = (row[0] or "").replace("\\", "/").replace(".", "/")
-    return GEN_MARK in cls.split("/")
+    if GEN_MARK in cls.split("/"):
+        return True
+    return bool(RUNNER.get("rows_by_title")) and (row[1] or "") in _generated_titles()
 
 
 def is_setup_row(row):
@@ -1547,8 +1704,8 @@ def write_report(analysis, static, inventory, selected, generated, results, fail
     if quarantined:
         lines += [
             "## 🛑 New automation held back",
-            "The targeted run failed, so the merged code may contain a regression (or the new test is wrong). "
-            "The new specs were **not committed**. Review them below and commit manually if they are correct.",
+            "These specs were **not committed** (the targeted run failed, or Agent 2 could not get them passing). "
+            "Review them below and commit manually if they are correct.",
             "",
         ]
         for path, code in quarantined.items():
@@ -1621,6 +1778,18 @@ def main():
         if only_new:
             print("ℹ️  Only the new tests failed; existing tests are green. New specs quarantined.")
             failed = False
+    if FAILED_DRAFTS:  # Agent 2 could not get these passing: hand them to a human instead of dropping them
+        os.makedirs(QUARANTINE_DIR, exist_ok=True)
+        notes = ["", "### Drafts that failed validation", "",
+                 "Agent 2 tried to write and heal these tests but they still failed against the running app. "
+                 "The last draft of each is in the **draft PR** for a QA engineer to finish or discard:", ""]
+        for p, (code, err) in FAILED_DRAFTS.items():
+            with open(os.path.join(QUARANTINE_DIR, os.path.basename(p)), "w", encoding="utf-8") as f:
+                f.write(code if code.endswith("\n") else code + "\n")
+            quarantined[p] = code
+            last = " ".join((err or "").split())[:300]
+            notes += [f"- `{os.path.basename(p)}` - last error: {last or 'see the run log'}"]
+        decision = ((decision or "## ⚠️ Needs your decision\n") + "\n".join(notes) + "\n")
     write_report(analysis, static, inventory, selected, generated, results, failed, llm_error, quarantined, decision)
     os.makedirs(RESULTS_DIR, exist_ok=True)
     with open(DECISION_FILE, "w", encoding="utf-8") as f:   # used as the draft-PR description by the workflow
@@ -1632,4 +1801,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--init" in sys.argv:  # draft the setup for a new repository: python post_merge_qa_agent.py --init [--check] [--force]
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "qa-agent"))
+        import qa_init
+        sys.exit(qa_init.main([a for a in sys.argv[1:] if a != "--init"]))
     sys.exit(main())
