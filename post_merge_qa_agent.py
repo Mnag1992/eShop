@@ -1592,41 +1592,141 @@ def is_generated_row(row):
     return bool(RUNNER.get("rows_by_title")) and (row[1] or "") in _generated_titles()
 
 
-def removed_tokens(diff):
-    """What the merged change took away from the application: attribute names, ids, CSS classes and visible text
-    that appear in removed lines, are not added back, and exist nowhere in the source any more."""
-    rem, add, skip = set(), set(), False
-    e2e = (E2E_DIR.rstrip("/") + "/")
+_FRAMEWORK_ATTRS = ("data-enhance", "data-bs-", "data-toggle", "data-target", "data-dismiss", "data-ride", "data-slide",
+                    "data-popper", "data-id", "data-key", "data-value", "data-index")
 
-    def toks(line):
-        out = set(m.lower() for m in re.findall(r"\b(?:data|aria)-[\w-]+", line))
-        out |= {m.lower() for m in re.findall(r"""\bid=["']([\w-]{4,})["']""", line)}
-        for cls in re.findall(r"""\bclass=["']([^"']+)["']""", line):
-            out |= {c.lower() for c in cls.split() if len(c) >= 6 and "-" in c}
-        if "<" in line:  # visible text of markup lines: tags and template expressions are cut away
-            txt = re.sub(r"<[^>]*>", "|", line)
-            txt = re.sub(r"@\([^)]*\)|@[\w.?]+(\([^)]*\))?|\{\{[^}]*\}\}|\$\{[^}]*\}|[$%{}]", "|", txt)
-            for seg in txt.split("|"):
-                seg = re.sub(r"\s+", " ", seg).strip(" :.,-()[]")
-                if len(seg) >= 8 and len(seg.split()) >= 2 and not seg.startswith(("//", "/*")):
-                    out.add(seg.lower())
-        return out
 
+def _line_tokens(line, aria=True, strong=None):
+    """Names a test can look for in one line of markup: data-* attributes, ids, CSS classes, visible text."""
+    out = {m.lower() for m in re.findall(r"\bdata-[\w-]+", line) if not m.lower().startswith(_FRAMEWORK_ATTRS)}
+    if aria:
+        out |= {m.lower() for m in re.findall(r"\baria-[\w-]+", line)}
+    ids = {m.lower() for m in re.findall(r"""\bid=["']([\w-]{4,})["']""", line)}
+    out |= ids
+    if strong is not None:  # names a test would target: data-* attributes, ids, visible text
+        strong |= {t for t in out if t.startswith("data-")} | ids
+    for cls in re.findall(r"""\bclass=["']([^"']+)["']""", line):
+        out |= {c.lower() for c in cls.split() if len(c) >= 6 and "-" in c}
+    if "<" in line:  # visible text of markup lines: tags and template expressions are cut away
+        txt = re.sub(r"<[^>]*>", "|", line)
+        txt = re.sub(r"@\([^)]*\)|@[\w.?]+(\([^)]*\))?|\{\{[^}]*\}\}|\$\{[^}]*\}|[$%{}]", "|", txt)
+        for seg in txt.split("|"):
+            seg = re.sub(r"\s+", " ", seg).strip(" :.,-()[]")
+            if len(seg) >= 8 and len(seg.split()) >= 2 and not seg.startswith(("//", "/*")):
+                out.add(seg.lower())
+                if strong is not None:
+                    strong.add(seg.lower())
+    return out
+
+
+def _diff_lines(diff):
+    """(removed, added) lines of the application files in a diff (changes to the tests themselves are skipped)."""
+    rem, add, skip = [], [], False
+    e2e = E2E_DIR.rstrip("/") + "/"
     for ln in diff.splitlines():
         if ln.startswith("diff --git"):
             m = re.match(r"diff --git a/(.*?) b/", ln)
-            skip = bool(m) and m.group(1).startswith(e2e)  # changes to the tests themselves are not app removals
+            skip = bool(m) and m.group(1).startswith(e2e)
             continue
         if skip or ln.startswith(("---", "+++")):
             continue
         if ln.startswith("-"):
-            rem |= toks(ln[1:])
+            rem.append(ln[1:])
         elif ln.startswith("+"):
-            add |= toks(ln[1:])
+            add.append(ln[1:])
+    return rem, add
+
+
+def removed_tokens(diff):
+    """What the merged change took away from the application: attribute names, ids, CSS classes and visible text
+    that appear in removed lines, are not added back, and exist nowhere in the source any more."""
+    rem_lines, add_lines = _diff_lines(diff)
+    rem = set().union(*map(_line_tokens, rem_lines)) if rem_lines else set()
+    add = set().union(*map(_line_tokens, add_lines)) if add_lines else set()
     gone = sorted(rem - add, key=lambda t: (-len(t), t))[:150]
     head = os.getenv("DIFF_HEAD") or "HEAD"
     still = lambda t: run(["git", "grep", "-q", "-i", "-F", "-e", t, head, "--", SRC_DIR]).returncode == 0
     return [t for t in gone if not still(t)]
+
+
+def added_elements(diff):
+    """What the change put on the page: one entry per added line that carries a new data-* attribute, id or
+    visible text -> {"label": the name a test would look for, "tokens": every name on that line}."""
+    rem_lines, add_lines = _diff_lines(diff)
+    old = set().union(*map(_line_tokens, rem_lines)) if rem_lines else set()
+    out, seen = [], set()
+    for ln in add_lines:
+        strong = set()
+        new = {t for t in _line_tokens(ln, aria=False, strong=strong) if t not in old}
+        strong &= new
+        if not strong:
+            continue
+        key = next((t for t in sorted(strong) if t.startswith("data-")), None) or next(
+            (t for t in sorted(strong) if " " not in t), None) or sorted(strong)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        phrase = next((t for t in sorted(strong, key=len, reverse=True) if " " in t), "")
+        out.append({"label": key, "phrase": phrase, "tokens": sorted(new)})
+    return out
+
+
+COVERAGE_GAPS = []   # added elements that still have no test after the coverage pass
+
+
+def coverage_pass(diff, analysis, static):
+    """Everything the change added to the page should be looked at by some test. For what no test mentions after
+    Agent 2's first pass, ask Agent 2 once more; whatever is still uncovered is listed in the report."""
+    global COVERAGE_GAPS
+    COVERAGE_GAPS = []
+    if not diff:
+        return []
+    try:
+        gaps = uncovered_elements(diff)
+        if not gaps:
+            return []
+        print(f"🔎 Coverage check: {len(gaps)} added element(s) no test mentions yet: {', '.join(g['label'] for g in gaps[:8])}")
+        extra = coverage_gap_scenarios(analysis, gaps)
+        analysis.setdefault("test_scenarios", []).extend(extra)
+        written = agent_2_automate({"test_scenarios": extra, "blast_radius": analysis.get("blast_radius", {})}, static)
+        COVERAGE_GAPS = [g["phrase"] or g["label"] for g in uncovered_elements(diff)]
+        return written
+    except LLMUnavailable:
+        raise
+    except Exception as e:  # the check must never stop the pipeline
+        print(f"ℹ️  Coverage check skipped: {e}")
+        return []
+
+
+def tests_text():
+    """Lower-cased text of every test file and helper (what a test could already be looking for)."""
+    files = set(list_spec_files(E2E_DIR, recursive=True)) | {f for f in HELPER_FILES if os.path.exists(f)}
+    return "\n".join(read(f) for f in sorted(files)).lower()
+
+
+def uncovered_elements(diff, extra_text=""):
+    """Added elements that no test file (and nothing in extra_text) mentions yet."""
+    text = tests_text() + "\n" + extra_text.lower()
+    return [e for e in added_elements(diff) if not any(t in text for t in e["tokens"])]
+
+
+def coverage_gap_scenarios(analysis, gaps, limit=6):
+    """Scenarios for added elements that nothing covers, in the format Agent 1 uses, so Agent 2 writes the tests."""
+    pages = ", ".join(analysis.get("blast_radius", {}).get("affected_pages", [])) or "the page that shows it"
+    base = next((x for x in analysis.get("test_scenarios", []) if x.get("target_spec")), {})
+    owner = safe_name(base.get("target_spec"), "ChangeCoverage")
+    out = []
+    for i, g in enumerate(gaps[:limit], start=1):
+        what = g["phrase"] or g["label"]
+        sel = f" (selector or id: {g['label']})" if g["label"] != what else ""
+        out.append({
+            "id": f"TC_COVERAGE_{i:03d}", "title": f"Verify '{what}' is shown on the page after this change",
+            "steps": [f"Open {pages}; put the page in a state where the element is visible (use the helpers)",
+                      f"Find the element{sel}"],
+            "expected": f"The element is present and shows the exact value the application computes for the test data: {what}",
+            "type": "positive", "priority": "P2", "logged_in": base.get("logged_in", True), "status": "missing",
+            "covered_by": [], "automatable": True, "target_spec": owner, "origin": "coverage check"})
+    return out
 
 
 def row_spec_text(row):
@@ -1745,6 +1845,10 @@ def write_report(analysis, static, inventory, selected, generated, results, fail
         + ("  |  ⚠️ repo-wide change - all journeys considered" if static["full_run"] else ""),
         "",
         *([decision] if decision else []),
+        *(["## 🔎 Added by this change but not checked by any test", "",
+           *[f"- {g}" for g in COVERAGE_GAPS], "",
+           "The agent tried to automate these and could not (or the test was held back). Add a test or confirm a manual check.", ""]
+          if COVERAGE_GAPS else []),
         "## Impact summary",
         analysis.get("impact_summary", "-"),
         "",
@@ -1859,6 +1963,7 @@ def main():
 
         print(f"🤖 Stage 3: Agent 2 automating missing scenarios with {RUNNER['label']}...")
         generated = agent_2_automate(analysis, static)
+        generated += coverage_pass(diff, analysis, static)
     except (LLMUnavailable, ValueError) as e:  # ValueError covers malformed JSON from the LLM
         llm_error = str(e)
         print(f"⚠️  {e}\n➡️  Continuing with rule-based impact analysis (existing tests of impacted journeys).")
