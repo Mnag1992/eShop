@@ -58,12 +58,6 @@
   ],
 
   "prompts_dir": "qa-agent/prompts",
-  "pricing_file": "qa-agent/pricing.json",
-  "cost": {
-    "free_providers": ["github", "gemini"],
-    "reference_models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
-    "prs_per_month": 50
-  },
 
   "prompt_vars": {
     "example_step": "Add 'Adventurer GPS Watch' to the bag",
