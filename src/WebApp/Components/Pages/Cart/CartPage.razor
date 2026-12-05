@@ -106,6 +106,7 @@
                 </p>
                 <p class="cart-item-count" data-cart-item-count>@ItemCountLabel</p>
                 <p class="cart-smallest-line" data-cart-smallest-line>Smallest line total: $@SmallestLineTotal?.ToPriceDisplay()</p>
+                <p class="cart-largest-quantity" data-cart-largest-quantity>Largest quantity of one item: @LargestQuantity</p>
                 <p class="cart-max-note" data-cart-max-note>Maximum @MaxQuantityPerItem per item</p>
                 <a href="checkout" class="button button-primary">Check out</a>
                 <a href="" class="cart-summary-link">
@@ -140,6 +141,9 @@
 
     // Lowest Quantity x UnitPrice among the lines in the bag (0 when the bag is empty).
     private decimal? SmallestLineTotal => basketItems?.Select(i => i.Quantity * i.UnitPrice).DefaultIfEmpty(0m).Min();
+
+    // Highest quantity among the lines in the bag (0 when the bag is empty).
+    private int LargestQuantity => basketItems?.Select(i => CurrentOrPendingQuantity(i.ProductId, i.Quantity)).DefaultIfEmpty(0).Max() ?? 0;
 
     // A single product can be bought at most this many times per order; larger quantities are capped.
     private const int MaxQuantityPerItem = 10;
